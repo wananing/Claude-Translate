@@ -2,6 +2,8 @@
 
 > Type in any language. Claude hears English.
 
+[中文](README.zh.md) | [日本語](README.ja.md)
+
 **claude-trs** is a lightweight PTY wrapper for the [Claude CLI](https://claude.ai/code) that translates your input on the fly using any OpenAI-compatible API. Prefix your message with `;;` and it's translated to English before Claude ever sees it — no copy-pasting, no switching tabs, no interruption to your flow.
 
 Optionally, Claude's responses are translated back to your language and shown inline below the reply.
