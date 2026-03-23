@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""
+PTY wrapper that intercepts stdin, translates ;; -prefixed lines to English,
+then injects the result back into the Claude input box.
+"""
+import json
+import logging
+import os
+import pty
+import queue
+import select
+import signal
+import sys
+import termios
+import threading
+import time
+import tty
+
+REAL_CLAUDE = "/home/wang/.local/bin/claude"
+LOG_PATH = "/tmp/claude-wrapper.log"
+
+ARK_API_KEY = os.environ.get("VOLC_ARK_API_KEY", "4ea26bb5-c773-4e31-ad64-1ecd73ae4057")
+ARK_URL = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+ARK_MODEL = "doubao-seed-2-0-lite-260215"
+
+# ANSI helpers written to the user's real terminal (stdout_fd), not the PTY
+_STATUS_START = b"\r\n\x1b[2m\xe2\x97\x86 translating: \x1b[0m\x1b[33m"  # ◆ translating: (yellow)
+_STATUS_CLEAR = b"\x1b[0m\r\x1b[2K\x1b[1A\r\x1b[2K"                      # reset, erase 2 lines
+
+logging.basicConfig(
+    filename=LOG_PATH,
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+log = logging.getLogger("wrapper")
+
+
+def _do_translate(text: str, token_cb) -> str:
+    """
+    Stream-translate *text* to English via Volc Ark API.
+    Calls token_cb(chunk: str) for each streamed token.
+    Returns the full translated string, or the original on failure.
+    """
+    try:
+        import httpx
+    except ImportError:
+        log.error("httpx not installed; run: pip install httpx")
+        return text
+
+    if not ARK_API_KEY:
+        log.error("VOLC_ARK_API_KEY not set")
+        return text
+
+    headers = {"Authorization": f"Bearer {ARK_API_KEY}"}
+    payload = {
+        "model": ARK_MODEL,
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "Translate the following text to English. "
+                    "Output only the translated text, nothing else.\n\n"
+                    f"{text}"
+                ),
+            }
+        ],
+        "thinking": {"type": "disabled"},
+        "stream": True,
+        "max_tokens": 2048,
+    }
+
+    tokens = []
+    try:
+        with httpx.stream("POST", ARK_URL, json=payload,
+                          headers=headers, timeout=30.0) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:]
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                    delta = chunk["choices"][0]["delta"].get("content", "")
+                    if delta:
+                        tokens.append(delta)
+                        token_cb(delta)
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    pass
+    except Exception as e:
+        log.error("translation request failed: %s", e)
+        return text
+
+    result = "".join(tokens).strip()
+    log.info("translated %r -> %r", text, result)
+    return result if result else text
+
+
+def main():
+    master_fd, slave_fd = pty.openpty()
+
+    pid = os.fork()
+    if pid == 0:
+        os.close(master_fd)
+        os.setsid()
+        import fcntl
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        os.dup2(slave_fd, 0)
+        os.dup2(slave_fd, 1)
+        os.dup2(slave_fd, 2)
+        if slave_fd > 2:
+            os.close(slave_fd)
+        os.execv(REAL_CLAUDE, [REAL_CLAUDE] + sys.argv[1:])
+        sys.exit(1)
+
+    os.close(slave_fd)
+
+    def handle_winch(signum, frame):
+        import fcntl
+        buf = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b'\x00' * 8)
+        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, buf)
+
+    signal.signal(signal.SIGWINCH, handle_winch)
+    handle_winch(None, None)
+
+    old_tty = termios.tcgetattr(sys.stdin.fileno())
+    try:
+        tty.setraw(sys.stdin.fileno())
+        _proxy_loop(master_fd)
+    finally:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_tty)
+
+    os.waitpid(pid, 0)
+
+
+def _read_escape_seq(stdin_fd: int) -> bytes:
+    """Read a full ANSI/VT escape sequence starting after the ESC byte."""
+    seq = b"\x1b"
+    try:
+        b = os.read(stdin_fd, 1)
+    except OSError:
+        return seq
+    seq += b
+
+    if b == b"[":
+        while True:
+            try:
+                b = os.read(stdin_fd, 1)
+            except OSError:
+                break
+            seq += b
+            if 0x40 <= b[0] <= 0x7E:
+                break
+    elif b == b"]":
+        while True:
+            try:
+                b = os.read(stdin_fd, 1)
+            except OSError:
+                break
+            seq += b
+            if b == b"\x07":
+                break
+            if b == b"\x1b":
+                try:
+                    seq += os.read(stdin_fd, 1)
+                except OSError:
+                    pass
+                break
+
+    return seq
+
+
+def _proxy_loop(master_fd: int):
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    line_buf = ""
+
+    # Communication queues between proxy loop and translation thread
+    # token_queue: ("token", str) for each streamed chunk
+    # inject_queue: ("done", original_len, full_translation) when complete
+    token_queue: queue.Queue = queue.Queue()
+    inject_queue: queue.Queue = queue.Queue()
+    translating = False
+
+    def run_translation(original_len: int, to_translate: str):
+        def on_token(chunk: str):
+            token_queue.put(chunk)
+
+        translated = _do_translate(to_translate, on_token)
+        inject_queue.put((original_len, translated))
+
+    while True:
+        # --- Drain streamed tokens → append to status line on stdout ---
+        while translating:
+            try:
+                chunk = token_queue.get_nowait()
+                os.write(stdout_fd, chunk.encode("utf-8"))
+            except queue.Empty:
+                break
+
+        # --- Check for completed translation ---
+        if translating:
+            try:
+                original_len, translated = inject_queue.get_nowait()
+                # Clear status line, restore cursor
+                os.write(stdout_fd, _STATUS_CLEAR)
+                # Delete original typed text from Claude's input
+                os.write(master_fd, b"\x7f" * original_len)
+                time.sleep(0.05)
+                # Inject translated text
+                os.write(master_fd, translated.encode("utf-8"))
+                line_buf = translated
+                translating = False
+                log.info("injected: len=%d %r", original_len, translated)
+            except queue.Empty:
+                pass
+
+        try:
+            watch = [master_fd] if translating else [master_fd, stdin_fd]
+            rfds, _, _ = select.select(watch, [], [], 0.05)
+        except (select.error, ValueError):
+            break
+
+        # PTY output → our stdout
+        if master_fd in rfds:
+            try:
+                data = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            os.write(stdout_fd, data)
+
+        # stdin → PTY (blocked while translating)
+        if stdin_fd in rfds:
+            try:
+                ch = os.read(stdin_fd, 1)
+            except OSError:
+                break
+            if not ch:
+                break
+
+            if ch == b"\x1b":
+                seq = _read_escape_seq(stdin_fd)
+                os.write(master_fd, seq)
+                continue
+
+            if ch in (b"\r", b"\n"):
+                text = line_buf
+                if text.startswith(";;"):
+                    to_translate = text[2:].strip()
+                    if to_translate:
+                        log.debug(";; trigger: %r", to_translate)
+                        translating = True
+                        # Show status area on the user's terminal
+                        os.write(stdout_fd, _STATUS_START)
+                        t = threading.Thread(
+                            target=run_translation,
+                            args=(len(text), to_translate),
+                            daemon=True,
+                        )
+                        t.start()
+                        line_buf = ""
+                        continue
+
+                os.write(master_fd, ch)
+                line_buf = ""
+
+            elif ch == b"\x7f" or ch == b"\x08":
+                if line_buf:
+                    line_buf = line_buf[:-1]
+                os.write(master_fd, ch)
+
+            elif ch == b"\x15":
+                line_buf = ""
+                os.write(master_fd, ch)
+
+            else:
+                raw = ch
+                if ch[0] & 0x80:
+                    if ch[0] & 0xE0 == 0xC0:
+                        n = 1
+                    elif ch[0] & 0xF0 == 0xE0:
+                        n = 2
+                    elif ch[0] & 0xF8 == 0xF0:
+                        n = 3
+                    else:
+                        n = 0
+                    for _ in range(n):
+                        try:
+                            raw += os.read(stdin_fd, 1)
+                        except OSError:
+                            break
+                try:
+                    line_buf += raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    pass
+                os.write(master_fd, raw)
+
+
+if __name__ == "__main__":
+    main()
